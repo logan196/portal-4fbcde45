@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Monack Lab · GSE309522 spatial workbench</title>
+<style>
+html,body{margin:0;height:100%;background:#fff;color:#0B1F2A;font-family:Inter,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+.wrap{display:flex;align-items:center;justify-content:center;height:100%}
+.card{width:340px;border:1px solid #D6DEE3;border-radius:8px;padding:28px 28px 22px;box-shadow:0 2px 14px rgba(11,31,42,.06)}
+.brand{font-weight:700;letter-spacing:.2px;color:#1F6F78;font-size:13px;text-transform:uppercase}
+h1{font-size:19px;margin:8px 0 4px}p{font-size:13px;color:#566474;margin:0 0 16px}
+.expiry{font-size:12.5px;color:#2b4250;background:#f3f6f7;border:1px solid #D6DEE3;border-radius:6px;padding:8px 10px;margin:0 0 14px}
+.expiry:empty{display:none}
+input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #C9D1D7;border-radius:6px;font-size:14px}
+button{margin-top:12px;width:100%;padding:10px;border:0;border-radius:6px;background:#1F6F78;color:#fff;font-size:14px;cursor:pointer}
+button:disabled{opacity:.6}.err{color:#C2410C;font-size:12px;min-height:16px;margin-top:8px}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0;display:none;background:#fff}
+</style></head><body>
+<div class="wrap" id="gate"><form class="card" id="f">
+<div class="brand">Artemis Biolabs</div><h1>Monack Lab · GSE309522 spatial workbench</h1><p>Private portal. Enter the password you were given.</p>
+<div class="expiry" id="expiry"></div>
+<input id="pw" type="password" autocomplete="current-password" placeholder="Password" autofocus>
+<button id="go" type="submit">Open portal</button><div class="err" id="err"></div></form></div>
+<iframe id="app" title="Portal"></iframe>
+<script>
+const CFG = {"salt": "9bEEFNjAxzQ2kNbnQxW9Tg==", "iter": 600000, "mid": "c14d5ed729e387057992495d", "check": "87b362bf28ac8f4a4b887dab", "expires": ""};
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+class StaleError extends Error {} /* blob store moved on from this (browser-cached) copy of the page */
+class ExpiredError extends Error {} /* access window in the encrypted manifest has passed */
+async function derive(pw, cfg) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: b64(cfg.salt), iterations: cfg.iter }, base, 256));
+}
+async function check(raw, cfg) {
+  const r = await fetch("b/" + cfg.check + ".bin", { cache: "no-cache" });
+  if (!r.ok) throw new StaleError("check blob " + r.status);
+  const buf = new Uint8Array(await r.arrayBuffer());
+  const k = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]);
+  await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12), additionalData: new TextEncoder().encode(cfg.check) }, k, buf.slice(12));
+}
+async function unlock(raw, cfg) {
+  const reg = await navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }); await navigator.serviceWorker.ready;
+  const sw = reg.active || navigator.serviceWorker.controller;
+  await new Promise((res, rej) => { const ch = new MessageChannel(); ch.port1.onmessage = e => e.data.ok ? res() : rej(new Error(e.data.error || "unlock failed")); sw.postMessage({ type: "key", raw: raw.buffer, mid: cfg.mid }, [ch.port2]); });
+  if (!navigator.serviceWorker.controller) { await new Promise(r => setTimeout(r, 300)); }
+  document.getElementById("gate").style.display = "none";
+  const f = document.getElementById("app"); f.src = "app/index.html" + location.search; f.style.display = "block";
+}
+async function freshCfg() { /* bypass the browser cache and read the page as currently deployed */
+  const html = await (await fetch(location.pathname + location.search, { cache: "reload" })).text();
+  const m = html.match(/const CFG = (\{[^;]*\});/);
+  if (!m) return null;
+  try { const c = JSON.parse(m[1]); return c && c.check && c.check !== CFG.check ? c : null; } catch (e) { return null; }
+}
+function expired(cfg) { /* local date against the expiry baked into the encrypted manifest */
+  return !!cfg.expires && new Date().toISOString().slice(0, 10) > cfg.expires;
+}
+async function tryOpen(pw, cfg) {
+  if (expired(cfg)) throw new ExpiredError("access expired");
+  const raw = await derive(pw, cfg); await check(raw, cfg); await unlock(raw, cfg);
+}
+document.getElementById("f").onsubmit = async ev => {
+  ev.preventDefault(); const btn = document.getElementById("go"), err = document.getElementById("err");
+  if (!("serviceWorker" in navigator) || !crypto.subtle) { err.textContent = "This browser cannot open the portal (needs HTTPS and a modern browser)."; return; }
+  btn.disabled = true; btn.textContent = "Unlocking…"; err.textContent = "";
+  const pw = document.getElementById("pw").value.trim(); /* pasted passwords routinely carry a trailing space or newline */
+  try { await tryOpen(pw, CFG); return; }
+  catch (e) {
+    if (e instanceof ExpiredError) {
+      err.textContent = "Access to this portal ended on " + CFG.expires + ". Ask Artemis Biolabs to reissue it.";
+      btn.disabled = false; btn.textContent = "Open portal";
+    } else if (e instanceof StaleError) {
+      /* this copy of the page predates the latest deploy: retry once against the fresh config */
+      try {
+        const c = await freshCfg();
+        if (c) { await tryOpen(pw, c); return; }
+        err.textContent = "The portal was updated moments ago. Reload this page and try again.";
+      } catch (e2) {
+        err.textContent = e2 instanceof StaleError ? "The portal is updating right now. Try again in a minute." : "Incorrect password.";
+      }
+    } else {
+      err.textContent = "Incorrect password.";
+    }
+    btn.disabled = false; btn.textContent = "Open portal";
+  }
+};
+</script></body></html>
